@@ -1,184 +1,353 @@
-using System.Collections.ObjectModel;
-using System.ComponentModel;
+namespace dz;
+
 using System.Windows;
 using System.Windows.Controls;
-using System.Windows.Input;
 using System.Windows.Media;
-
-namespace dz;
 
 public partial class MainWindow : Window
 {
-    private readonly TcpChatClient _chatClient;
-    private readonly ObservableCollection<ChatMessageItem> _messages;
-    private string _currentUserName = string.Empty;
+    private readonly GameClientService _clientService = new();
+    private readonly Button[] _cells;
+    private char _mySymbol = ' ';
+    private bool _isMyTurn = false;
+    private bool _gameActive = false;
 
     public MainWindow()
     {
         InitializeComponent();
-        _chatClient = new TcpChatClient();
-        _messages = new ObservableCollection<ChatMessageItem>();
-        lstMessages.ItemsSource = _messages;
 
-        _chatClient.MessageReceived += OnMessageReceived;
-        _chatClient.Disconnected += OnServerDisconnected;
+        _cells = new Button[]
+        {
+            cell0, cell1, cell2,
+            cell3, cell4, cell5,
+            cell6, cell7, cell8
+        };
+
+        _clientService.GameStarted += OnGameStarted;
+        _clientService.WaitingForOpponent += OnWaitingForOpponent;
+        _clientService.BoardUpdated += OnBoardUpdated;
+        _clientService.DrawOffered += OnDrawOffered;
+        _clientService.DrawDeclined += OnDrawDeclined;
+        _clientService.GameOver += OnGameOver;
+        _clientService.ErrorReceived += OnErrorReceived;
+        _clientService.Disconnected += OnDisconnected;
     }
 
     private async void BtnConnect_Click(object sender, RoutedEventArgs e)
     {
-        string name = txtUserName.Text.Trim();
+        string name = txtPlayerName.Text.Trim();
         string ip = txtServerIp.Text.Trim();
 
         if (string.IsNullOrWhiteSpace(name))
         {
-            ShowLoginError("Будь ласка, введіть своє ім'я.");
-            txtUserName.Focus();
+            ShowConnectionError("Введіть ваше ім'я.");
+            txtPlayerName.Focus();
             return;
         }
 
         if (string.IsNullOrWhiteSpace(ip))
         {
-            ShowLoginError("Будь ласка, введіть IP адресу сервера.");
+            ShowConnectionError("Введіть IP адресу сервера.");
             txtServerIp.Focus();
             return;
         }
 
         if (!int.TryParse(txtServerPort.Text.Trim(), out int port))
         {
-            ShowLoginError("Некоректний номер порту сервера.");
+            ShowConnectionError("Некоректний порт сервера.");
             txtServerPort.Focus();
             return;
         }
 
+        string mode = rbPvE.IsChecked == true ? "PVE" : "PVP";
+
         btnConnect.IsEnabled = false;
-        loginErrorBorder.Visibility = Visibility.Collapsed;
+        txtConnectionStatus.Visibility = Visibility.Collapsed;
 
-        var result = await _chatClient.ConnectAsync(ip, port, name);
-
-        if (result.Success)
+        bool connected = await _clientService.ConnectAsync(ip, port, mode, name);
+        if (!connected)
         {
-            _currentUserName = name;
-            txtCurrentUserHeader.Text = _currentUserName;
-            txtAvatarLetter.Text = _currentUserName.Length > 0 ? _currentUserName[0].ToString().ToUpper() : "U";
-            txtParticipantsCount.Text = $"Учасників: 1 / {result.MaxParticipants}";
+            ShowConnectionError("Не вдалося підключитися до сервера. Перевірте адресу та запуск сервера.");
+            btnConnect.IsEnabled = true;
+        }
+    }
 
-            _messages.Clear();
-            loginPanel.Visibility = Visibility.Collapsed;
-            chatPanel.Visibility = Visibility.Visible;
-            txtMessageInput.Focus();
+    private void OnWaitingForOpponent(string message)
+    {
+        Dispatcher.Invoke(() =>
+        {
+            viewConnection.Visibility = Visibility.Collapsed;
+            viewGame.Visibility = Visibility.Visible;
+            txtModeBadge.Text = "Режим: Людина-людина";
+            txtPlayerSymbolBadge.Text = "Ви: X";
+            txtOpponentBadge.Text = "Суперник: Очікування...";
+            txtTurnStatus.Text = message;
+            pnlGameOver.Visibility = Visibility.Collapsed;
+            pnlDrawOffer.Visibility = Visibility.Collapsed;
+            pnlNotification.Visibility = Visibility.Collapsed;
+            SetBoardEnabled(false);
+            btnOfferDraw.IsEnabled = false;
+            btnSurrender.IsEnabled = false;
+        });
+    }
+
+    private void OnGameStarted(string mode, char symbol, string opponentName)
+    {
+        Dispatcher.Invoke(() =>
+        {
+            _mySymbol = symbol;
+            _gameActive = true;
+            _isMyTurn = symbol == 'X';
+
+            viewConnection.Visibility = Visibility.Collapsed;
+            viewGame.Visibility = Visibility.Visible;
+            pnlGameOver.Visibility = Visibility.Collapsed;
+            pnlDrawOffer.Visibility = Visibility.Collapsed;
+            pnlNotification.Visibility = Visibility.Collapsed;
+
+            txtModeBadge.Text = $"Режим: {mode}";
+            txtPlayerSymbolBadge.Text = $"Ви: {_mySymbol}";
+            txtOpponentBadge.Text = $"Суперник: {opponentName}";
+
+            ResetBoardUi();
+            UpdateTurnState();
+        });
+    }
+
+    private void OnBoardUpdated(string board, char currentTurn, string status)
+    {
+        Dispatcher.Invoke(() =>
+        {
+            if (board.Length >= 9)
+            {
+                for (int i = 0; i < 9; i++)
+                {
+                    char c = board[i];
+                    _cells[i].Content = c == ' ' ? string.Empty : c.ToString();
+                    if (c == 'X')
+                    {
+                        _cells[i].Foreground = new SolidColorBrush(Color.FromRgb(37, 99, 235));
+                    }
+                    else if (c == 'O')
+                    {
+                        _cells[i].Foreground = new SolidColorBrush(Color.FromRgb(220, 38, 38));
+                    }
+                }
+            }
+
+            _isMyTurn = _gameActive && currentTurn == _mySymbol;
+            txtTurnStatus.Text = status;
+
+            UpdateTurnState();
+        });
+    }
+
+    private void UpdateTurnState()
+    {
+        if (_isMyTurn)
+        {
+            cardTurnStatus.Background = new SolidColorBrush(Color.FromRgb(240, 253, 244));
+            cardTurnStatus.BorderBrush = new SolidColorBrush(Color.FromRgb(34, 197, 94));
+            txtTurnStatus.Foreground = new SolidColorBrush(Color.FromRgb(21, 128, 61));
+            btnOfferDraw.IsEnabled = true;
+            btnSurrender.IsEnabled = true;
+
+            for (int i = 0; i < 9; i++)
+            {
+                _cells[i].IsEnabled = string.IsNullOrEmpty(_cells[i].Content?.ToString());
+            }
         }
         else
         {
-            ShowLoginError(result.Message);
+            cardTurnStatus.Background = new SolidColorBrush(Color.FromRgb(248, 250, 252));
+            cardTurnStatus.BorderBrush = new SolidColorBrush(Color.FromRgb(226, 232, 240));
+            txtTurnStatus.Foreground = new SolidColorBrush(Color.FromRgb(71, 85, 105));
+            btnOfferDraw.IsEnabled = false;
+            btnSurrender.IsEnabled = false;
+
+            SetBoardEnabled(false);
+        }
+    }
+
+    private async void Cell_Click(object sender, RoutedEventArgs e)
+    {
+        if (!_gameActive || !_isMyTurn)
+        {
+            return;
         }
 
+        if (sender is Button btn && btn.Tag != null && int.TryParse(btn.Tag.ToString(), out int index))
+        {
+            if (string.IsNullOrEmpty(btn.Content?.ToString()))
+            {
+                btn.IsEnabled = false;
+                _isMyTurn = false;
+                btnOfferDraw.IsEnabled = false;
+                btnSurrender.IsEnabled = false;
+                await _clientService.SendMoveAsync(index);
+            }
+        }
+    }
+
+    private async void BtnOfferDraw_Click(object sender, RoutedEventArgs e)
+    {
+        if (!_gameActive || !_isMyTurn)
+        {
+            return;
+        }
+
+        await _clientService.SendOfferDrawAsync();
+    }
+
+    private void OnDrawOffered(string opponent)
+    {
+        Dispatcher.Invoke(() =>
+        {
+            txtDrawOfferPrompt.Text = $"{opponent} пропонує завершити гру внічию!";
+            pnlDrawOffer.Visibility = Visibility.Visible;
+        });
+    }
+
+    private async void BtnAcceptDraw_Click(object sender, RoutedEventArgs e)
+    {
+        pnlDrawOffer.Visibility = Visibility.Collapsed;
+        await _clientService.SendDrawResponseAsync(true);
+    }
+
+    private async void BtnDeclineDraw_Click(object sender, RoutedEventArgs e)
+    {
+        pnlDrawOffer.Visibility = Visibility.Collapsed;
+        await _clientService.SendDrawResponseAsync(false);
+    }
+
+    private void OnDrawDeclined(string message)
+    {
+        Dispatcher.Invoke(() =>
+        {
+            txtNotification.Text = message;
+            pnlNotification.Visibility = Visibility.Visible;
+            _ = Task.Delay(3000).ContinueWith(_ => Dispatcher.Invoke(() => pnlNotification.Visibility = Visibility.Collapsed));
+        });
+    }
+
+    private async void BtnSurrender_Click(object sender, RoutedEventArgs e)
+    {
+        if (!_gameActive || !_isMyTurn)
+        {
+            return;
+        }
+
+        var result = MessageBox.Show("Ви дійсно бажаєте визнати поразку?", "Визнання поразки", MessageBoxButton.YesNo, MessageBoxImage.Question);
+        if (result == MessageBoxResult.Yes)
+        {
+            await _clientService.SendSurrenderAsync();
+        }
+    }
+
+    private void OnGameOver(string result, string reason)
+    {
+        Dispatcher.Invoke(() =>
+        {
+            _gameActive = false;
+            _isMyTurn = false;
+            SetBoardEnabled(false);
+            btnOfferDraw.IsEnabled = false;
+            btnSurrender.IsEnabled = false;
+            pnlDrawOffer.Visibility = Visibility.Collapsed;
+
+            pnlGameOver.Visibility = Visibility.Visible;
+            txtGameOverReason.Text = reason;
+
+            if (result == "WIN")
+            {
+                txtGameOverTitle.Text = "ПЕРЕМОГА!";
+                txtGameOverTitle.Foreground = new SolidColorBrush(Color.FromRgb(16, 185, 129));
+            }
+            else if (result == "LOSE")
+            {
+                txtGameOverTitle.Text = "ПОРАЗКА!";
+                txtGameOverTitle.Foreground = new SolidColorBrush(Color.FromRgb(239, 68, 68));
+            }
+            else
+            {
+                txtGameOverTitle.Text = "НІЧИЯ!";
+                txtGameOverTitle.Foreground = new SolidColorBrush(Color.FromRgb(245, 158, 11));
+            }
+
+            txtTurnStatus.Text = "Партія завершена";
+        });
+    }
+
+    private void OnErrorReceived(string message)
+    {
+        Dispatcher.Invoke(() =>
+        {
+            txtNotification.Text = message;
+            pnlNotification.Visibility = Visibility.Visible;
+            _ = Task.Delay(3000).ContinueWith(_ => Dispatcher.Invoke(() => pnlNotification.Visibility = Visibility.Collapsed));
+        });
+    }
+
+    private void OnDisconnected()
+    {
+        Dispatcher.Invoke(() =>
+        {
+            if (_gameActive)
+            {
+                _gameActive = false;
+                _isMyTurn = false;
+                SetBoardEnabled(false);
+                btnOfferDraw.IsEnabled = false;
+                btnSurrender.IsEnabled = false;
+                txtNotification.Text = "З'єднання з сервером розірвано.";
+                pnlNotification.Visibility = Visibility.Visible;
+            }
+            btnConnect.IsEnabled = true;
+        });
+    }
+
+    private void BtnReturnMenu_Click(object sender, RoutedEventArgs e)
+    {
+        _clientService.Disconnect();
+        viewGame.Visibility = Visibility.Collapsed;
+        viewConnection.Visibility = Visibility.Visible;
         btnConnect.IsEnabled = true;
     }
 
-    private async void BtnSendMessage_Click(object sender, RoutedEventArgs e)
+    private void BtnExitGame_Click(object sender, RoutedEventArgs e)
     {
-        string text = txtMessageInput.Text.Trim();
-
-        if (string.IsNullOrWhiteSpace(text))
-        {
-            txtMessageWarning.Visibility = Visibility.Visible;
-            txtMessageInput.BorderBrush = Brushes.Red;
-            txtMessageInput.Focus();
-            return;
-        }
-
-        txtMessageWarning.Visibility = Visibility.Collapsed;
-        txtMessageInput.BorderBrush = new SolidColorBrush(Color.FromRgb(203, 213, 225));
-        txtMessageInput.Clear();
-
-        await _chatClient.SendMessageAsync(text);
+        _clientService.Disconnect();
+        viewGame.Visibility = Visibility.Collapsed;
+        viewConnection.Visibility = Visibility.Visible;
+        btnConnect.IsEnabled = true;
     }
 
-    private async void BtnLeaveChat_Click(object sender, RoutedEventArgs e)
+    private void ResetBoardUi()
     {
-        var confirm = MessageBox.Show("Ви дійсно бажаєте покинути бесіду?", "Вихід", MessageBoxButton.YesNo, MessageBoxImage.Question);
-        if (confirm != MessageBoxResult.Yes)
+        foreach (var cell in _cells)
         {
-            return;
-        }
-
-        await _chatClient.DisconnectAsync();
-        ReturnToLogin("Ви покинули бесіду.");
-    }
-
-    private void OnMessageReceived(ChatMessageItem item)
-    {
-        Dispatcher.Invoke(() =>
-        {
-            _messages.Add(item);
-            if (item.ActiveCount > 0 && item.MaxCount > 0)
-            {
-                txtParticipantsCount.Text = $"Учасників: {item.ActiveCount} / {item.MaxCount}";
-            }
-            messagesScrollViewer.ScrollToEnd();
-        });
-    }
-
-    private void OnServerDisconnected()
-    {
-        Dispatcher.Invoke(() =>
-        {
-            if (chatPanel.Visibility == Visibility.Visible)
-            {
-                ReturnToLogin("З'єднання з сервером було розірвано.");
-            }
-        });
-    }
-
-    private void ReturnToLogin(string notice)
-    {
-        chatPanel.Visibility = Visibility.Collapsed;
-        loginPanel.Visibility = Visibility.Visible;
-        _messages.Clear();
-        txtMessageWarning.Visibility = Visibility.Collapsed;
-        txtMessageInput.Clear();
-
-        if (!string.IsNullOrEmpty(notice))
-        {
-            ShowLoginError(notice);
-        }
-
-        txtUserName.Focus();
-    }
-
-    private void ShowLoginError(string error)
-    {
-        txtLoginError.Text = error;
-        loginErrorBorder.Visibility = Visibility.Visible;
-    }
-
-    private void TxtUserName_KeyDown(object sender, KeyEventArgs e)
-    {
-        if (e.Key == Key.Enter)
-        {
-            BtnConnect_Click(sender, e);
+            cell.Content = string.Empty;
+            cell.IsEnabled = true;
         }
     }
 
-    private void TxtMessageInput_KeyDown(object sender, KeyEventArgs e)
+    private void SetBoardEnabled(bool enabled)
     {
-        if (e.Key == Key.Enter)
+        foreach (var cell in _cells)
         {
-            BtnSendMessage_Click(sender, e);
+            cell.IsEnabled = enabled;
         }
     }
 
-    private void TxtMessageInput_TextChanged(object sender, TextChangedEventArgs e)
+    private void ShowConnectionError(string msg)
     {
-        if (!string.IsNullOrWhiteSpace(txtMessageInput.Text))
-        {
-            txtMessageWarning.Visibility = Visibility.Collapsed;
-            txtMessageInput.BorderBrush = new SolidColorBrush(Color.FromRgb(203, 213, 225));
-        }
+        txtConnectionStatus.Text = msg;
+        txtConnectionStatus.Visibility = Visibility.Visible;
     }
 
-    private async void Window_Closing(object sender, CancelEventArgs e)
+    protected override void OnClosed(EventArgs e)
     {
-        await _chatClient.DisconnectAsync();
+        base.OnClosed(e);
+        _clientService.Disconnect();
     }
 }

@@ -1,204 +1,381 @@
-using System.Net;
-using System.Net.Sockets;
-using System.Text;
-using System.Text.Json;
-
 namespace Server;
 
-public class ChatMessagePayload
+using System.Net;
+using System.Net.Sockets;
+
+public class Program
 {
-    public string Sender { get; set; } = string.Empty;
-    public string Time { get; set; } = string.Empty;
-    public string Text { get; set; } = string.Empty;
-    public bool IsSystem { get; set; }
-    public int ActiveCount { get; set; }
-    public int MaxCount { get; set; }
-}
+    private static readonly Queue<ClientConnection> WaitingQueue = new();
+    private static readonly object QueueLock = new();
 
-internal class Program
-{
-    private const int Port = 9000;
-    private const int MaxParticipants = 5;
-
-    private static readonly List<ClientHandler> Clients = new();
-    private static readonly object LockObj = new();
-
-    private static async Task Main(string[] args)
+    public static async Task Main(string[] args)
     {
-        Console.OutputEncoding = Encoding.UTF8;
-        Console.Title = $"TCP Чат Сервер (Ліміт учасників: {MaxParticipants})";
+        int port = 9005;
+        if (args.Length > 0 && int.TryParse(args[0], out int customPort))
+        {
+            port = customPort;
+        }
 
-        Console.WriteLine("==========================================================");
-        Console.WriteLine("        TCP Сервер групового обміну повідомленнями        ");
-        Console.WriteLine("==========================================================");
-        Console.WriteLine($"[НАЛАШТУВАННЯ] Порт: {Port}");
-        Console.WriteLine($"[НАЛАШТУВАННЯ] Максимальна кількість учасників: {MaxParticipants}");
-        Console.WriteLine("----------------------------------------------------------");
-
-        var listener = new TcpListener(IPAddress.Any, Port);
+        var listener = new TcpListener(IPAddress.Any, port);
         listener.Start();
-        Console.WriteLine($"[СЕРВЕР] Очікування підключень клієнтів на порті {Port}...");
+        Console.WriteLine($"Сервер 'Хрестики-Нолики' запущено на порту {port}...");
 
         while (true)
         {
             try
             {
                 var tcpClient = await listener.AcceptTcpClientAsync();
-                _ = Task.Run(() => HandleClientAsync(tcpClient));
+                var connection = new ClientConnection(tcpClient);
+                _ = Task.Run(() => HandleClientAsync(connection));
             }
             catch (Exception ex)
             {
-                Console.WriteLine($"[ПОМИЛКА] {ex.Message}");
+                Console.WriteLine($"Помилка підключення: {ex.Message}");
             }
         }
     }
 
-    private static async Task HandleClientAsync(TcpClient tcpClient)
+    private static async Task HandleClientAsync(ClientConnection client)
     {
-        var stream = tcpClient.GetStream();
-        var reader = new StreamReader(stream, Encoding.UTF8);
-        var writer = new StreamWriter(stream, Encoding.UTF8) { AutoFlush = true };
-
-        string clientEndpoint = tcpClient.Client.RemoteEndPoint?.ToString() ?? "Unknown";
-        string? clientName = null;
-        ClientHandler? clientHandler = null;
-
         try
         {
-            string? firstLine = await reader.ReadLineAsync();
-            if (string.IsNullOrWhiteSpace(firstLine) || !firstLine.StartsWith("LOGIN:", StringComparison.OrdinalIgnoreCase))
+            while (client.IsConnected)
             {
-                await writer.WriteLineAsync("ERROR:Необхідно передати ім'я у форматі LOGIN:<ім'я>");
-                tcpClient.Close();
-                return;
-            }
-
-            clientName = firstLine.Substring(6).Trim();
-
-            if (string.IsNullOrWhiteSpace(clientName))
-            {
-                await writer.WriteLineAsync("ERROR:Ім'я не може бути порожнім");
-                tcpClient.Close();
-                return;
-            }
-
-            lock (LockObj)
-            {
-                if (Clients.Count >= MaxParticipants)
-                {
-                    Console.WriteLine($"[ВІДХИЛЕНО] {clientName} ({clientEndpoint}) - досягнуто ліміт ({MaxParticipants} учасників)");
-                    writer.WriteLine($"ERROR:Досягнуто максимальну кількість учасників у бесіді ({MaxParticipants}). Підключення відхилено.");
-                    tcpClient.Close();
-                    return;
-                }
-
-                if (Clients.Any(c => string.Equals(c.Name, clientName, StringComparison.OrdinalIgnoreCase)))
-                {
-                    writer.WriteLine($"ERROR:Учасник з ім'ям \"{clientName}\" вже присутній у бесіді");
-                    tcpClient.Close();
-                    return;
-                }
-
-                clientHandler = new ClientHandler(clientName, tcpClient, reader, writer);
-                Clients.Add(clientHandler);
-            }
-
-            await writer.WriteLineAsync($"OK:Успішне підключення|{MaxParticipants}");
-            Console.WriteLine($"[+ВХІД] {clientName} під'єднався ({clientEndpoint}). Учасників: {Clients.Count}/{MaxParticipants}");
-
-            await BroadcastSystemMessageAsync($"{clientName} приєднався(-лася) до бесіди");
-
-            string? line;
-            while ((line = await reader.ReadLineAsync()) != null)
-            {
-                if (line.Equals("LEAVE", StringComparison.OrdinalIgnoreCase))
+                string? line = await client.ReadLineAsync();
+                if (line == null)
                 {
                     break;
                 }
 
-                if (line.StartsWith("MSG:", StringComparison.OrdinalIgnoreCase))
+                line = line.Trim();
+                if (string.IsNullOrEmpty(line))
                 {
-                    string messageText = line.Substring(4).Trim();
-                    if (!string.IsNullOrEmpty(messageText))
-                    {
-                        Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] {clientName}: {messageText}");
-                        await BroadcastUserMessageAsync(clientName, messageText);
-                    }
+                    continue;
+                }
+
+                string[] parts = line.Split(':', 3);
+                string command = parts[0].ToUpperInvariant();
+
+                switch (command)
+                {
+                    case "START":
+                        await HandleStartCommand(client, parts);
+                        break;
+
+                    case "MOVE":
+                        await HandleMoveCommand(client, parts);
+                        break;
+
+                    case "OFFER_DRAW":
+                        await HandleOfferDrawCommand(client);
+                        break;
+
+                    case "DRAW_RESPONSE":
+                        await HandleDrawResponseCommand(client, parts);
+                        break;
+
+                    case "SURRENDER":
+                        await HandleSurrenderCommand(client);
+                        break;
+
+                    case "QUIT":
+                        client.Close();
+                        return;
                 }
             }
         }
         catch (Exception ex)
         {
-            Console.WriteLine($"[ПОМИЛКА КЛІЄНТА] {clientName ?? clientEndpoint}: {ex.Message}");
+            Console.WriteLine($"Помилка обробки клієнта {client.Name}: {ex.Message}");
         }
         finally
         {
-            if (clientHandler != null)
+            HandleClientDisconnect(client);
+        }
+    }
+
+    private static async Task HandleStartCommand(ClientConnection client, string[] parts)
+    {
+        if (parts.Length < 3)
+        {
+            return;
+        }
+
+        string modeStr = parts[1].Trim().ToUpperInvariant();
+        client.Name = parts[2].Trim();
+
+        if (modeStr == "PVE")
+        {
+            client.PlayerSymbol = 'X';
+            var session = new GameSession(GameMode.PvE, client);
+            client.Session = session;
+
+            await client.SendAsync("GAME_START:Людина-комп'ютер:X:Комп'ютер");
+            await client.SendAsync($"BOARD:{new string(session.Board)}:X:Ваш хід");
+            Console.WriteLine($"Почато гру PvE для {client.Name}");
+        }
+        else if (modeStr == "PVP")
+        {
+            ClientConnection? opponent = null;
+
+            lock (QueueLock)
             {
-                lock (LockObj)
+                while (WaitingQueue.Count > 0)
                 {
-                    Clients.Remove(clientHandler);
+                    var candidate = WaitingQueue.Dequeue();
+                    if (candidate.IsConnected)
+                    {
+                        opponent = candidate;
+                        break;
+                    }
                 }
 
-                Console.WriteLine($"[-ВИХІД] {clientHandler.Name} покинув бесіду. Учасників: {Clients.Count}/{MaxParticipants}");
-                await BroadcastSystemMessageAsync($"{clientHandler.Name} покинув(-ла) бесіду");
+                if (opponent == null)
+                {
+                    WaitingQueue.Enqueue(client);
+                }
             }
 
-            tcpClient.Close();
-        }
-    }
-
-    private static async Task BroadcastUserMessageAsync(string sender, string text)
-    {
-        var payload = new ChatMessagePayload
-        {
-            Sender = sender,
-            Time = DateTime.Now.ToString("HH:mm:ss"),
-            Text = text,
-            IsSystem = false,
-            ActiveCount = Clients.Count,
-            MaxCount = MaxParticipants
-        };
-
-        await BroadcastAsync(payload);
-    }
-
-    private static async Task BroadcastSystemMessageAsync(string text)
-    {
-        var payload = new ChatMessagePayload
-        {
-            Sender = "СЕРВЕР",
-            Time = DateTime.Now.ToString("HH:mm:ss"),
-            Text = text,
-            IsSystem = true,
-            ActiveCount = Clients.Count,
-            MaxCount = MaxParticipants
-        };
-
-        await BroadcastAsync(payload);
-    }
-
-    private static async Task BroadcastAsync(ChatMessagePayload payload)
-    {
-        string json = JsonSerializer.Serialize(payload);
-        List<ClientHandler> activeClients;
-
-        lock (LockObj)
-        {
-            activeClients = Clients.ToList();
-        }
-
-        foreach (var client in activeClients)
-        {
-            try
+            if (opponent == null)
             {
-                await client.Writer.WriteLineAsync(json);
+                await client.SendAsync("WAITING:Очікування другого гравця...");
+                Console.WriteLine($"Гравець {client.Name} в черзі очікування PvP");
             }
-            catch
+            else
             {
+                opponent.PlayerSymbol = 'X';
+                client.PlayerSymbol = 'O';
+
+                var session = new GameSession(GameMode.PvP, opponent, client);
+                opponent.Session = session;
+                client.Session = session;
+
+                await opponent.SendAsync($"GAME_START:Людина-людина:X:{client.Name}");
+                await client.SendAsync($"GAME_START:Людина-людина:O:{opponent.Name}");
+
+                await opponent.SendAsync($"BOARD:{new string(session.Board)}:X:Ваш хід");
+                await client.SendAsync($"BOARD:{new string(session.Board)}:X:Хід суперника ({opponent.Name})");
+
+                Console.WriteLine($"Почато гру PvP: {opponent.Name} (X) проти {client.Name} (O)");
             }
         }
     }
 
-    private record ClientHandler(string Name, TcpClient Client, StreamReader Reader, StreamWriter Writer);
+    private static async Task HandleMoveCommand(ClientConnection client, string[] parts)
+    {
+        var session = client.Session;
+        if (session == null || session.IsFinished)
+        {
+            return;
+        }
+
+        if (session.CurrentTurn != client.PlayerSymbol)
+        {
+            await client.SendAsync("ERROR:Зараз не ваш хід!");
+            return;
+        }
+
+        if (parts.Length < 2 || !int.TryParse(parts[1], out int cellIndex))
+        {
+            return;
+        }
+
+        bool moved = session.MakeMove(cellIndex, client.PlayerSymbol);
+        if (!moved)
+        {
+            await client.SendAsync("ERROR:Неприпустимий хід!");
+            return;
+        }
+
+        if (session.Mode == GameMode.PvE)
+        {
+            if (session.IsFinished)
+            {
+                await EndPvESession(client, session);
+                return;
+            }
+
+            await client.SendAsync($"BOARD:{new string(session.Board)}:O:Хід комп'ютера...");
+
+            await Task.Delay(350);
+
+            int aiMove = session.GetBestAiMove();
+            if (aiMove >= 0)
+            {
+                session.MakeMove(aiMove, 'O');
+            }
+
+            if (session.IsFinished)
+            {
+                await EndPvESession(client, session);
+            }
+            else
+            {
+                await client.SendAsync($"BOARD:{new string(session.Board)}:X:Ваш хід");
+            }
+        }
+        else
+        {
+            var opponent = client == session.PlayerX ? session.PlayerO : session.PlayerX;
+
+            if (session.IsFinished)
+            {
+                await EndPvPSession(session);
+            }
+            else
+            {
+                await client.SendAsync($"BOARD:{new string(session.Board)}:{session.CurrentTurn}:Хід суперника");
+                if (opponent != null)
+                {
+                    await opponent.SendAsync($"BOARD:{new string(session.Board)}:{session.CurrentTurn}:Ваш хід");
+                }
+            }
+        }
+    }
+
+    private static async Task HandleOfferDrawCommand(ClientConnection client)
+    {
+        var session = client.Session;
+        if (session == null || session.IsFinished)
+        {
+            return;
+        }
+
+        if (session.CurrentTurn != client.PlayerSymbol)
+        {
+            await client.SendAsync("ERROR:Пропонувати нічию можна лише під час власного ходу!");
+            return;
+        }
+
+        if (session.Mode == GameMode.PvE)
+        {
+            session.AcceptDraw();
+            await EndPvESession(client, session);
+        }
+        else
+        {
+            var opponent = client == session.PlayerX ? session.PlayerO : session.PlayerX;
+            if (opponent != null)
+            {
+                await opponent.SendAsync($"DRAW_OFFER:{client.Name}");
+                await client.SendAsync("INFO:Пропозицію нічиєї надіслано супернику. Очікування відповіді...");
+            }
+        }
+    }
+
+    private static async Task HandleDrawResponseCommand(ClientConnection client, string[] parts)
+    {
+        var session = client.Session;
+        if (session == null || session.IsFinished)
+        {
+            return;
+        }
+
+        string answer = parts.Length > 1 ? parts[1].Trim().ToUpperInvariant() : "NO";
+        var opponent = client == session.PlayerX ? session.PlayerO : session.PlayerX;
+
+        if (answer == "ACCEPT" || answer == "YES")
+        {
+            session.AcceptDraw();
+            await EndPvPSession(session);
+        }
+        else
+        {
+            if (opponent != null)
+            {
+                await opponent.SendAsync("DRAW_DECLINED:Суперник відхилив вашу пропозицію нічиєї.");
+            }
+        }
+    }
+
+    private static async Task HandleSurrenderCommand(ClientConnection client)
+    {
+        var session = client.Session;
+        if (session == null || session.IsFinished)
+        {
+            return;
+        }
+
+        if (session.CurrentTurn != client.PlayerSymbol)
+        {
+            await client.SendAsync("ERROR:Визнати поразку можна лише під час власного ходу!");
+            return;
+        }
+
+        session.Surrender(client.PlayerSymbol);
+
+        if (session.Mode == GameMode.PvE)
+        {
+            await EndPvESession(client, session);
+        }
+        else
+        {
+            await EndPvPSession(session);
+        }
+    }
+
+    private static async Task EndPvESession(ClientConnection client, GameSession session)
+    {
+        string status = session.Winner == client.PlayerSymbol ? "WIN" : (session.Winner == 'D' ? "DRAW" : "LOSE");
+        await client.SendAsync($"BOARD:{new string(session.Board)}:{session.Winner}:Гра завершена");
+        await client.SendAsync($"GAME_OVER:{status}:{session.ResultMessage}");
+
+        await Task.Delay(500);
+        client.Close();
+    }
+
+    private static async Task EndPvPSession(GameSession session)
+    {
+        var px = session.PlayerX;
+        var po = session.PlayerO;
+
+        if (px != null && px.IsConnected)
+        {
+            string statusX = session.Winner == 'X' ? "WIN" : (session.Winner == 'D' ? "DRAW" : "LOSE");
+            await px.SendAsync($"BOARD:{new string(session.Board)}:{session.Winner}:Гра завершена");
+            await px.SendAsync($"GAME_OVER:{statusX}:{session.ResultMessage}");
+        }
+
+        if (po != null && po.IsConnected)
+        {
+            string statusO = session.Winner == 'O' ? "WIN" : (session.Winner == 'D' ? "DRAW" : "LOSE");
+            await po.SendAsync($"BOARD:{new string(session.Board)}:{session.Winner}:Гра завершена");
+            await po.SendAsync($"GAME_OVER:{statusO}:{session.ResultMessage}");
+        }
+
+        await Task.Delay(500);
+
+        px?.Close();
+        po?.Close();
+    }
+
+    private static void HandleClientDisconnect(ClientConnection client)
+    {
+        lock (QueueLock)
+        {
+            if (WaitingQueue.Contains(client))
+            {
+                var remaining = WaitingQueue.Where(c => c != client && c.IsConnected).ToList();
+                WaitingQueue.Clear();
+                foreach (var c in remaining)
+                {
+                    WaitingQueue.Enqueue(c);
+                }
+            }
+        }
+
+        var session = client.Session;
+        if (session != null && !session.IsFinished)
+        {
+            session.Surrender(client.PlayerSymbol);
+            var opponent = client == session.PlayerX ? session.PlayerO : session.PlayerX;
+            if (opponent != null && opponent.IsConnected)
+            {
+                _ = opponent.SendAsync($"GAME_OVER:WIN:Суперник від'єднався від сервера. Вам зараховано перемогу!");
+                _ = Task.Delay(500).ContinueWith(_ => opponent.Close());
+            }
+        }
+
+        client.Close();
+    }
 }
